@@ -7,7 +7,7 @@ import logging
 import settings
 
 from exceptions import ScreenCaptureError, MemoryError, MonitorError
-from ui_detector import ScreenCapturer
+from computer_vision import ScreenCapturer
 from hash_function import compute_dhash_vector, cosine_similarity
 
 

@@ -20,7 +20,7 @@ import numpy as np
 import settings
 from chroma_db import chroma_db as chroma  # Импортируем существующий экземпляр с правильным именем
 from exceptions import ChromaDBError
-from ui_detector import ScreenCapturer
+from computer_vision import ScreenCapturer, compute_image_hash
 from hash_function import compute_dhash_vector, dhash_vector_to_hex
 
 

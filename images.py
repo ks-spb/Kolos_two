@@ -14,22 +14,21 @@ import settings
 from chroma_db import chroma_db
 from manager import Manager
 from exceptions import ScreenCaptureError, ElementNotFoundError
-from hash_function import compute_dhash_vector, dhash_vector_to_hex
-from ui_detector import UIRegions
+from computer_vision import UIDetector, create_element_sample, find_element_on_screen
 
 
 def set_sample(manager: Manager, x: int, y: int) -> str:
     """
     Сохраняет область экрана, в которой произошло событие мыши, и получает её идентификатор.
-    
+
     Args:
         manager: Объект Manager для доступа к компонентам системы
         x: Координата X указателя мыши
         y: Координата Y указателя мыши
-        
+
     Returns:
         str: Идентификатор образца (sample_id)
-        
+
     Raises:
         ScreenCaptureError: Если текущий скриншот недоступен
         EmbeddingError: Если не удалось получить векторное представление
@@ -38,88 +37,66 @@ def set_sample(manager: Manager, x: int, y: int) -> str:
     if manager.screenshot is None:
         raise ScreenCaptureError("Текущий скриншот недоступен")
 
-    ui_regions = UIRegions(manager.screenshot)  # Создаем объект с регионами
-    region = ui_regions.process_click(x, y)  # Поиск региона содержащего элемент, по которому был клик
-    hash_region = dhash_vector_to_hex(region.dhash)  # Получаем шестнадцатиричный хэш
-    extended_region = ui_regions.merge_nearby_boxes(region, 30)  # Поиск расширенного региона (со стоящими рядом)
-    hash_extended_region = dhash_vector_to_hex(extended_region.dhash)  # Получаем шестнадцатиричный хэш
-
-    # print("Хэш основного региона", hash_region, "\n", region.dhash)
+    # Используем новый API компьютерного зрения
+    sample_metadata = create_element_sample(manager.screenshot, (x, y))
 
     # Создаем метаданные с текущим screen_id
     metadata = {'screen_id': manager.screen_id,
-                'hash_region': hash_region,
-                'hash_extended_region': hash_extended_region}
+                'hash_region': sample_metadata['hash_region'],
+                'hash_extended_region': sample_metadata['hash_extended_region']}
 
     sample_id = settings.generate_unique_id()
     chroma_db.create_sample(sample_id, metadata)
 
-    # ДЛЯ ОТЛАДКИ. Выводим команду, сохраняем скриншот
-    manager.report(green_blocks=ui_regions.regions, red_block=region.box, blue_block=extended_region.box)
+    # Получаем регионы для отладки
+    ui_detector = UIDetector(manager.screenshot)
+    regions = ui_detector.get_all_regions()
 
-    # ------------------------------------------------------------------------------
-    # Вывод найденного элемента по клику (красным - основной, зеленый - расширенный)
-    # screen_image = manager.screenshot.copy()
-    # x, y, w, h = region.box
-    # cv2.rectangle(screen_image, (x, y), (x + w, y + h), (255, 0, 0), 2)
-    # x, y, w, h = extended_region.box
-    # cv2.rectangle(screen_image, (x, y), (x + w, y + h), (0, 255, 0), 2)
-    # cv2.namedWindow("Element", cv2.WINDOW_FREERATIO)  # Окно можно изменять
-    # screen_image = cv2.cvtColor(screen_image, cv2.COLOR_BGR2RGB)
-    # cv2.imshow("Element", screen_image)
-    # cv2.waitKey(0)
-    # cv2.destroyAllWindows()
+    # ДЛЯ ОТЛАДКИ. Выводим команду, сохраняем скриншот
+    manager.report(green_blocks=[r['box'] for r in regions],
+                   red_block=sample_metadata['box'],
+                   blue_block=None)  # Для extended_region нужно получить box отдельно
 
     return sample_id
 
 
 def get_xy(manager: Manager, metadata: Dict) -> Tuple[int, int]:
     """
-    Находит координаты на  экране, где расположено изображение с указанным sample_id.
-    
+    Находит координаты на экране, где расположено изображение с указанным sample_id.
+
     Args:
         manager: Объект Manager для доступа к компонентам системы
         sample_id: Идентификатор образца
         metadata: Векторное представление образца
-        
+
     Returns:
         Tuple[int, int]: Координаты (x, y) найденного образца
-        
+
     Raises:
         FileNotFoundError: Если файл образца не найден
         ScreenCaptureError: Если текущий скриншот недоступен
         ValueError: Если образец не найден на текущем экране
     """
-    # Извлечение хэшей
-    hash_region = metadata['hash_region']
-    hash_extended_region = metadata['hash_extended_region']
-
-    # Проверяем наличие элемента на экране
+    # Проверяем наличие элемента на экране с ожиданием
     start_wait = time.time()
-    best_regions = []
-    while len(best_regions) == 0 and time.time() - start_wait < settings.PLAYER_ELEMENT_WAIT_TIME:
-        ui_regions = UIRegions(manager.screenshot)  # Создаем объект с регионами
-        best_regions = ui_regions.find_best_matching_regions(hash_region)  # Поиск регионов подходящих на образец (по хэшу)
-        manager.screen_update(0)
-        # time.sleep(0.3)
+    element_coords = None
 
-    # ДЛЯ ОТЛАДКИ. Выводим команду, сохраняем скриншот
-    manager.report(green_blocks=ui_regions.regions)
+    while element_coords is None and time.time() - start_wait < settings.PLAYER_ELEMENT_WAIT_TIME:
+        try:
+            element_coords = find_element_on_screen(manager.screenshot, metadata)
+        except ElementNotFoundError:
+            manager.screen_update(0)
+            # time.sleep(0.3)
 
-    if not best_regions:
+    if element_coords is None:
         raise ElementNotFoundError("Элемент на экране не найден")
 
-    if len(best_regions) > 1:
-        # Если найдено несколько похожих регионов, нужно использовать контекст
-        # Второй хэш учитывает рядом стоящие элементы
-        region = ui_regions.find_by_extended_regions(best_regions, hash_extended_region)  # Ищем среди регионов лучший
-        best_regions = [region] if region else []
+    # Получаем регионы для отладки
+    ui_detector = UIDetector(manager.screenshot)
+    regions = ui_detector.get_all_regions()
 
-    x, y, w, h = best_regions[0].box
+    # ДЛЯ ОТЛАДКИ. Выводим команду, сохраняем скриншот
+    manager.report(green_blocks=[r['box'] for r in regions])
 
-    # Вычисляем центр найденного образца
-    center_x = x + w // 2
-    center_y = y + h // 2
-    
-    return center_x, center_y
+    return element_coords
 
